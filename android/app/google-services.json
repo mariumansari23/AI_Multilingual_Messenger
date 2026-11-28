@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "765184215294",
+    "project_id": "ai-multilingual-messenger",
+    "storage_bucket": "ai-multilingual-messenger.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:765184215294:android:589557d717b848662f7daf",
+        "android_client_info": {
+          "package_name": "com.example.ai_multilingual_messenger"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyCihiC_VdlEhQ68-ra1vHQ8JhT7TN-1sDk"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

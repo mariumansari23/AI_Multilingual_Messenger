@@ -1,0 +1,376 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    
+    // ── Helper Functions ──────────────────────────────────────────────────
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+    
+    function isOwner(uid) {
+      return isAuthenticated() && request.auth.uid == uid;
+    }
+    
+    function validDisplayName(name) {
+      return name is string && name.size() >= 2 && name.size() <= 50;
+    }
+
+    function validDisplayNameLowercase(nameLower) {
+      return nameLower is string && nameLower.size() >= 2 && nameLower.size() <= 50;
+    }
+    
+    function validLanguageCode(code) {
+      return code is string && code.size() >= 2 && code.size() <= 10;
+    }
+    
+    function publicProfileCreateFields() {
+      let allowed = ['uid', 'displayName', 'displayNameLowercase', 'preferredLanguage',
+                     'avatarUrl', 'isOnline', 'lastSeen', 'createdAt', 'updatedAt'];
+      return request.resource.data.keys().hasOnly(allowed);
+    }
+    
+    function publicProfileUpdateFields() {
+      let allowed = ['displayName', 'displayNameLowercase', 'preferredLanguage',
+                     'avatarUrl', 'isOnline', 'lastSeen', 'updatedAt'];
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(allowed);
+    }
+    
+    function noEmailField() {
+      return !('email' in request.resource.data);
+    }
+
+    function immutableFieldsPreserved() {
+      return request.resource.data.uid == resource.data.uid
+        && request.resource.data.createdAt == resource.data.createdAt;
+    }
+
+    function validPrivateAccountCreate() {
+      let allowed = ['uid', 'email', 'createdAt', 'updatedAt'];
+      return request.resource.data.keys().hasOnly(allowed)
+        && request.resource.data.uid is string
+        && request.resource.data.email is string
+        && request.resource.data.email.size() >= 3;
+    }
+
+    function validPrivateAccountUpdate() {
+      let allowed = ['email', 'updatedAt'];
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(allowed)
+        && request.resource.data.uid == resource.data.uid
+        && request.resource.data.createdAt == resource.data.createdAt
+        && request.resource.data.email is string;
+    }
+    
+    // ── Public User Profiles: /users/{uid} ───────────────────────────────
+    match /users/{uid} {
+      // Any authenticated user can read public profiles (for user discovery)
+      allow read: if isAuthenticated();
+      
+      // Only the owner can create their own profile with validated fields
+      allow create: if isOwner(uid)
+        && publicProfileCreateFields()
+        && noEmailField()
+        && validDisplayName(request.resource.data.displayName)
+        && validDisplayNameLowercase(request.resource.data.displayNameLowercase)
+        && validLanguageCode(request.resource.data.preferredLanguage)
+        && request.resource.data.uid == uid;
+      
+      // Owner can update only permitted mutable fields (uid and createdAt are immutable)
+      allow update: if isOwner(uid)
+        && publicProfileUpdateFields()
+        && noEmailField()
+        && (!('displayName' in request.resource.data) || validDisplayName(request.resource.data.displayName))
+        && (!('displayNameLowercase' in request.resource.data) || validDisplayNameLowercase(request.resource.data.displayNameLowercase))
+        && (!('preferredLanguage' in request.resource.data) || validLanguageCode(request.resource.data.preferredLanguage))
+        && immutableFieldsPreserved();
+      
+      // Profiles cannot be deleted
+      allow delete: if false;
+      
+      // ── Private Account Data: /users/{uid}/private/account ──────────────
+      match /private/account {
+        allow read: if isOwner(uid);
+        allow create: if isOwner(uid)
+          && validPrivateAccountCreate()
+          && request.resource.data.uid == uid;
+        allow update: if isOwner(uid)
+          && validPrivateAccountUpdate();
+        allow delete: if false;
+      }
+      
+      // ── Per-User Conversation Settings ──────────────────────────────────
+      match /conversation_settings/{conversationId} {
+        allow read, write: if isOwner(uid);
+      }
+    }
+    
+    // ── Conversation Helpers ──────────────────────────────────────────────
+    function getConversation(convId) {
+      return get(/databases/$(database)/documents/conversations/$(convId)).data;
+    }
+
+    function isConversationParticipant(convData) {
+      return isAuthenticated() && request.auth.uid in convData.participantIds;
+    }
+
+    function getPeerUid(convData) {
+      return convData.participantIds[0] == request.auth.uid
+        ? convData.participantIds[1]
+        : convData.participantIds[0];
+    }
+
+    function validCanonicalConversationId(convId, participants) {
+      return participants is list
+        && participants.size() == 2
+        && participants[0] is string
+        && participants[1] is string
+        && participants[0] < participants[1]
+        && convId == (participants[0] + '_' + participants[1]);
+    }
+
+    function checkMessageData(msg, convId, convData) {
+      let myUid = request.auth.uid;
+      let peerUid = getPeerUid(convData);
+      return msg.chatId == convId
+        && msg.senderId == myUid
+        && msg.senderId == convData.lastMessageSenderId
+        && msg.receiverId == peerUid
+        && msg.originalContent == convData.lastMessageContent;
+    }
+
+    function messageMatchesConversation(convId, msgId, convData) {
+      let msgDocPath = /databases/$(database)/documents/conversations/$(convId)/messages/$(msgId);
+      return existsAfter(msgDocPath)
+        && checkMessageData(getAfter(msgDocPath).data, convId, convData);
+    }
+
+    function validConversationCreate(convId) {
+      let data = request.resource.data;
+      let allowedKeys = [
+        'id', 'participantIds', 'participantDetails', 'lastMessageContent',
+        'lastMessageSenderId', 'lastMessageTimestamp', 'unreadCounts',
+        'createdAt', 'updatedAt', 'lastMessageId'
+      ];
+      let myUid = request.auth.uid;
+      let isCanonical = validCanonicalConversationId(convId, data.participantIds);
+      let isParticipant = isAuthenticated() && (myUid in data.participantIds);
+      let peerUid = (isCanonical && isParticipant) ? getPeerUid(data) : '';
+
+      let baseValid = isAuthenticated()
+        && data.keys().hasOnly(allowedKeys)
+        && data.id == convId
+        && isCanonical
+        && isParticipant
+        && data.participantDetails is map
+        && data.lastMessageContent is string
+        && data.lastMessageSenderId is string
+        && (data.lastMessageTimestamp is int || data.lastMessageTimestamp is timestamp)
+        && data.unreadCounts is map
+        && (data.createdAt is int || data.createdAt is timestamp)
+        && (data.updatedAt is int || data.updatedAt is timestamp)
+        && (!('lastMessageId' in data) || data.lastMessageId is string);
+
+      // Case 1: Empty conversation (from getOrCreateConversation)
+      let isEmptyCreate = (!('lastMessageId' in data) || data.lastMessageId == null || data.lastMessageId == '')
+        && data.lastMessageContent == ''
+        && data.lastMessageSenderId == ''
+        && data.unreadCounts[data.participantIds[0]] == 0
+        && data.unreadCounts[data.participantIds[1]] == 0;
+
+      // Case 2: Conversation created with initial message in same batch
+      let hasValidMessageId = ('lastMessageId' in data) && data.lastMessageId is string && data.lastMessageId.size() > 0;
+      let isBatchCreateWithMessage = hasValidMessageId
+        && data.lastMessageSenderId == myUid
+        && data.unreadCounts[myUid] == 0
+        && data.unreadCounts[peerUid] == 1
+        && messageMatchesConversation(convId, data.lastMessageId, data);
+
+      return baseValid && (isEmptyCreate || isBatchCreateWithMessage);
+    }
+
+    function validConversationUpdate(convId) {
+      let data = request.resource.data;
+      let allowedKeys = [
+        'lastMessageContent', 'lastMessageSenderId', 'lastMessageTimestamp',
+        'lastMessageId', 'unreadCounts', 'updatedAt', 'participantDetails'
+      ];
+      let affected = data.diff(resource.data).affectedKeys();
+      let myUid = request.auth.uid;
+      let peerUid = getPeerUid(resource.data);
+
+      let baseValid = isConversationParticipant(resource.data)
+        && isConversationParticipant(data)
+        // Immutable conversation structure
+        && data.id == resource.data.id
+        && data.id == convId
+        && data.participantIds == resource.data.participantIds
+        && data.createdAt == resource.data.createdAt
+        // Only legitimate fields can be updated
+        && affected.hasOnly(allowedKeys)
+        // Participant details security: user can only update their own details, not the peer's
+        && (
+          !affected.hasAny(['participantDetails'])
+          || (
+            (!('participantDetails' in resource.data) || !(peerUid in resource.data.participantDetails) || data.participantDetails[peerUid] == resource.data.participantDetails[peerUid])
+          )
+        );
+
+      // Distinguish between message-sending update vs metadata/read-receipt update
+      let isMessageUpdate = affected.hasAny(['lastMessageContent', 'lastMessageSenderId', 'lastMessageTimestamp', 'lastMessageId'])
+        || (affected.hasAny(['unreadCounts']) && data.unreadCounts[peerUid] != resource.data.unreadCounts[peerUid]);
+
+      let validMessageSend = isMessageUpdate
+        && data.lastMessageSenderId == myUid
+        && ('lastMessageId' in data)
+        && data.lastMessageId is string
+        && data.lastMessageId.size() > 0
+        && (data.lastMessageTimestamp is int || data.lastMessageTimestamp is timestamp)
+        && data.lastMessageContent is string
+        && messageMatchesConversation(convId, data.lastMessageId, data)
+        && data.unreadCounts[myUid] == resource.data.unreadCounts[myUid]
+        && data.unreadCounts[peerUid] == resource.data.unreadCounts[peerUid] + 1;
+
+      let validNonMessageUpdate = !isMessageUpdate
+        && (
+          !affected.hasAny(['unreadCounts'])
+          || (
+            data.unreadCounts[myUid] == 0
+            && data.unreadCounts[peerUid] == resource.data.unreadCounts[peerUid]
+          )
+        );
+
+      return baseValid && (validMessageSend || validNonMessageUpdate);
+    }
+
+    // ── Message Helpers ───────────────────────────────────────────────────
+    function validMessageCreate(convId, messageId) {
+      let convDocPath = /databases/$(database)/documents/conversations/$(convId);
+      return existsAfter(convDocPath)
+        && validMessageWithParent(convId, messageId, getAfter(convDocPath).data);
+    }
+
+    function validMessageWithParent(convId, messageId, parentConv) {
+      let data = request.resource.data;
+      let allowedKeys = [
+        'messageId', 'chatId', 'senderId', 'senderName', 'receiverId',
+        'type', 'originalContent', 'originalLanguage', 'originalDirection',
+        'status', 'timestamp',
+        'translatedContent', 'targetLanguage', 'targetDirection',
+        'audioUrl', 'audioDurationMs', 'transcript'
+      ];
+      let peerUid = getPeerUid(parentConv);
+
+      return isConversationParticipant(parentConv)
+        && data.keys().hasOnly(allowedKeys)
+        && data.messageId == messageId
+        && data.chatId == convId
+        // Sender authentication & no impersonation
+        && data.senderId == request.auth.uid
+        && data.receiverId == peerUid
+        && data.senderName is string
+        && data.senderName.size() >= 1 && data.senderName.size() <= 100
+        // Type validation
+        && data.type in ['text', 'audio']
+        && (data.type != 'audio' || ('audioUrl' in data && data.audioUrl is string && data.audioUrl.size() > 0))
+        && data.originalContent is string
+        && data.originalContent.size() >= 1 && data.originalContent.size() <= 10000
+        && validLanguageCode(data.originalLanguage)
+        && data.originalDirection in ['ltr', 'rtl']
+        && data.status == 'sent'
+        && (data.timestamp is string || data.timestamp is timestamp || data.timestamp is int)
+        // Optional translation fields validation if present
+        && (!('translatedContent' in data) || (data.translatedContent is string && data.translatedContent.size() <= 10000))
+        && (!('targetLanguage' in data) || validLanguageCode(data.targetLanguage))
+        && (!('targetDirection' in data) || data.targetDirection in ['ltr', 'rtl'])
+        // Optional voice metadata validation if present
+        && (!('audioUrl' in data) || (data.audioUrl is string && data.audioUrl.size() > 0 && data.audioUrl.size() <= 2000))
+        && (!('audioDurationMs' in data) || (data.audioDurationMs is int && data.audioDurationMs >= 0 && data.audioDurationMs <= 3600000))
+        && (!('transcript' in data) || (data.transcript is string && data.transcript.size() <= 10000));
+    }
+
+    function validMessageUpdate(convId) {
+      let data = request.resource.data;
+      let parentConv = getConversation(convId);
+      let translationKeys = ['translatedContent', 'targetLanguage', 'targetDirection', 'transcript'];
+      let statusKey = ['status'];
+      let allowedKeys = ['translatedContent', 'targetLanguage', 'targetDirection', 'transcript', 'status'];
+      let affected = data.diff(resource.data).affectedKeys();
+
+      // Shared invariants: participant check and all immutable core fields preserved
+      let baseValid = isConversationParticipant(parentConv)
+        && affected.hasOnly(allowedKeys)
+        && data.messageId == resource.data.messageId
+        && data.chatId == resource.data.chatId
+        && data.senderId == resource.data.senderId
+        && data.senderName == resource.data.senderName
+        && data.receiverId == resource.data.receiverId
+        && data.type == resource.data.type
+        && data.originalContent == resource.data.originalContent
+        && data.originalLanguage == resource.data.originalLanguage
+        && data.originalDirection == resource.data.originalDirection
+        && data.timestamp == resource.data.timestamp;
+
+      // Translation-only update: either participant may update translation fields;
+      // status must remain unchanged.
+      let isTranslationUpdate = affected.hasOnly(translationKeys)
+        && data.status == resource.data.status
+        && (!affected.hasAny(['translatedContent']) || (data.translatedContent is string && data.translatedContent.size() <= 10000))
+        && (!affected.hasAny(['targetLanguage']) || validLanguageCode(data.targetLanguage))
+        && (!affected.hasAny(['targetDirection']) || data.targetDirection in ['ltr', 'rtl'])
+        && (!affected.hasAny(['transcript']) || (resource.data.type == 'audio' && data.transcript is string && data.transcript.size() <= 10000));
+
+      // Status-only update: ONLY the message receiver may advance status.
+      // Strict sequential lifecycle enforced server-side:
+      //   sent → delivered  (receiver confirms message reached their device)
+      //   delivered → seen  (receiver confirms they read the message)
+      //   sent → seen is NOT permitted (must pass through delivered first).
+      // Status regression is not permitted.
+      let isStatusUpdate = affected.hasOnly(statusKey)
+        && data.receiverId == request.auth.uid
+        && (
+             (resource.data.status == 'sent'      && data.status == 'delivered')
+          || (resource.data.status == 'delivered' && data.status == 'seen')
+        );
+
+      return baseValid && (isTranslationUpdate || isStatusUpdate);
+    }
+
+    // ── Conversations ─────────────────────────────────────────────────────
+    match /conversations/{conversationId} {
+      // Authenticated participants can read existing conversations; authenticated
+      // users may also check existence (resource == null) in getOrCreateConversation
+      // transactions without exposing any data. Listing remains participant-only.
+      allow get: if isAuthenticated()
+        && (resource == null || isConversationParticipant(resource.data));
+      allow list: if isConversationParticipant(resource.data);
+
+      // Authenticated participant can create a conversation with canonical validation
+      allow create: if validConversationCreate(conversationId);
+
+      // Authenticated participants can update metadata safely
+      allow update: if validConversationUpdate(conversationId);
+
+      // Deletion is disabled
+      allow delete: if false;
+
+      // ── Messages Subcollection: /conversations/{conversationId}/messages/{messageId} ──
+      match /messages/{messageId} {
+        // Authenticated participants can read messages
+        allow read: if isConversationParticipant(getConversation(conversationId));
+
+        // Authenticated sender in conversation can create message
+        allow create: if validMessageCreate(conversationId, messageId);
+
+        // Participants can update translation and status fields only
+        allow update: if validMessageUpdate(conversationId);
+
+        // Deletion is disabled
+        allow delete: if false;
+      }
+    }
+    
+    // ── Catch-all: Deny all other access ──────────────────────────────────
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
